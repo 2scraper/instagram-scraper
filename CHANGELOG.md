@@ -13,6 +13,13 @@ that changes a default is called out at the top of its entry.
 - CI only: the offline-checks job runs on `ubuntu-24.04` instead of `ubuntu-latest`, which moved to Ubuntu 26.04, where `actions/setup-python` has no Python 3.9 build. 3.9 stays the supported floor.
 - Docker: the image installs `libatomic1` before Playwright. Recent Playwright releases' Node driver needs it to run `playwright install` at all, and the slim base image does not ship it, so the image build failed.
 
+### Fixed
+
+- A browser that closes mid-run can no longer hang the pyppeteer engine or turn a challenged URL into a block.
+  > Behaviour change: on a challenge page whose browser then closes, the URL is now a failed fetch (exit **5**, or **6** with the rows already read) instead of blocked (exit **3**), and no solve is bought for it.
+
+  pyppeteer's page read is now bounded (15 s); a read still pending on a dropped connection counts as a closed browser. Measured 2026-11-30: with Chromium killed just before a read, `page.content()` never settled in 3 of 6 tries, and one earlier kill-harness run of this engine was stopped at its 240 s limit. Closing the page and the browser afterwards is bounded too. The wait for a self-clearing challenge took every failed read for a redirect in progress, so with the browser gone it kept the stale challenge page, could buy a solve for it, and reported the URL as blocked. A closed browser (Playwright `TargetClosedError`, pyppeteer "Session closed" / "Target closed", Selenium "invalid session id") now ends that wait. A page that is only navigating is waited out as before.
+
 ## [0.4.0] - 2026-11-05
 
 > **Behaviour changes.**

@@ -131,6 +131,7 @@ def decide(*, url: str, http_status: Optional[int], html: str, scraper_api: bool
 # boundary.
 # --------------------------------------------------------------------------- #
 import logging as _logging
+import re as _re
 from pathlib import Path as _Path
 from typing import Protocol as _Protocol
 
@@ -140,6 +141,31 @@ from proxy_pool import is_proxy_dead_error as _is_proxy_dead_error, redact_crede
 _log = _logging.getLogger("page_flow")
 
 CHALLENGE_WAIT_S = 15  # a self-clearing challenge, if one ever appears, gets this long
+
+# What each driver raises once the browser behind it is gone, measured
+# 2026-11-27/30 by killing a local Chromium under each one. Over CDP
+# Playwright still reports the page open and the browser connected
+# afterwards, so the exception is the only sign. A page that is only
+# navigating raises other errors ("page is navigating", "Execution context
+# was destroyed"), which stay what they were.
+_BROWSER_GONE_TYPES = ("TargetClosedError", "InvalidSessionIdException")
+_BROWSER_GONE_RE = _re.compile(
+    r"Target page, context or browser has been closed"        # Playwright
+    r"|Session closed\. Most likely the page has been closed"  # pyppeteer, between two calls
+    r"|Protocol error [\w.]+: Target closed"                   # pyppeteer, a call in flight
+    r"|invalid session id")                                    # Selenium
+
+
+class BrowserClosed(RuntimeError):
+    """Raised by an engine's bounded page read when the CDP connection has
+    dropped without the driver saying so."""
+
+
+def browser_gone(exc: BaseException) -> bool:
+    """True when `exc` means the browser itself is gone, not a busy page:
+    a transport failure for this URL, never a block or an empty page."""
+    return (isinstance(exc, BrowserClosed) or type(exc).__name__ in _BROWSER_GONE_TYPES
+            or bool(_BROWSER_GONE_RE.search(str(exc))))
 
 
 class PageSession(_Protocol):
@@ -345,7 +371,9 @@ async def fetch_item(engine: Engine, args, url: str, index: int, proxy_pool, cli
             waited += 1
             try:
                 html = await session.content()
-            except Exception:  # noqa: BLE001 — mid-navigation while the challenge redirects
+            except Exception as exc:  # noqa: BLE001 — mid-navigation while the challenge redirects
+                if browser_gone(exc):
+                    raise  # not a redirect: the stale challenge page must not read as a block
                 continue
         if waited and not is_challenge(html):
             _log.info("%s: challenge cleared by itself after %.0fs.", url, waited)

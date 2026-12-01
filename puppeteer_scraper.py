@@ -65,6 +65,12 @@ from scraper_api_client import TwoCaptchaClient
 ENGINE_NAME = "puppeteer"
 NAV_TIMEOUT_MS = 45_000
 READINESS_WAIT_S = 1.5  # see playwright_scraper.READINESS_WAIT_MS
+# A page read is quick; past this the connection is checked. Measured
+# 2026-11-30: with Chromium killed just before a read, page.content() never
+# settled in 3 of 6 tries (the connection already marked closed).
+READ_TIMEOUT_S = 15.0
+# Closing what is left of a browser that died must not hang the run either.
+CLOSE_TIMEOUT_S = 10.0
 CDP_CONNECT_TIMEOUT_S = 60
 
 log = logging.getLogger("puppeteer_scraper")
@@ -264,18 +270,27 @@ class _PyppeteerSession:
         return response.status if response is not None else None
 
     async def content(self) -> str:
-        return await self.page.content()
+        try:
+            return await asyncio.wait_for(self.page.content(), READ_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            connection = getattr(self.browser, "_connection", None)
+            if connection is not None and not getattr(connection, "_connected", True):
+                raise page_flow.BrowserClosed("the CDP connection dropped") from None
+            raise
 
     async def wait(self, seconds: float) -> None:
         await asyncio.sleep(seconds)
 
     async def close(self) -> None:
         try:
-            await self.page.close()
+            await asyncio.wait_for(self.page.close(), CLOSE_TIMEOUT_S)
         except Exception:  # noqa: BLE001 — cleanup only
             pass
         if self.owns_browser:
-            await _release(self.browser, remote=False)
+            try:
+                await asyncio.wait_for(_release(self.browser, remote=False), CLOSE_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                log.debug("browser release timed out: the browser is gone")
 
 
 class _PyppeteerEngine:

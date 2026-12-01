@@ -1071,7 +1071,7 @@ def _():
 
 class _FakeSession:
     def __init__(self, script):
-        self.script, self.closed = dict(script), False
+        self.script, self.closed, self.reads = dict(script), False, 0
 
     async def goto(self, url):
         step = self.script.get("goto")
@@ -1080,6 +1080,10 @@ class _FakeSession:
         return self.script.get("status", 200)
 
     async def content(self):
+        self.reads += 1
+        gone = self.script.get("gone_on_read")  # the read on which the browser is gone
+        if gone and self.reads >= gone:
+            raise _gone(self.script["gone_engine"])
         return self.script.get("html", "")
 
     async def wait(self, seconds):
@@ -1087,6 +1091,22 @@ class _FakeSession:
 
     async def close(self):
         self.closed = True
+
+
+# What each driver raises once its browser is gone (class name and text
+# measured 2026-11-27/30 by killing a local Chromium under each driver).
+_GONE_SHAPES = {
+    "playwright": ("TargetClosedError", "Page.content: Target page, context or browser has been closed"),
+    "puppeteer": ("NetworkError", "Protocol Error (Runtime.callFunctionOn): Session closed. "
+                                  "Most likely the page has been closed."),
+    "puppeteer-in-flight": ("NetworkError", "Protocol error Runtime.callFunctionOn: Target closed."),
+    "selenium": ("InvalidSessionIdException", "Message: invalid session id"),
+}
+
+
+def _gone(engine):
+    name, message = _GONE_SHAPES[engine]
+    return type(name, (Exception,), {})(message)
 
 
 class _FakeEngine:
@@ -1174,6 +1194,55 @@ def _():
     assert reasons.count("not_attempted") == 8 - page_flow.STOP_AFTER_CONSECUTIVE_BLOCKS and reasons.count("rate_limited") == 3, reasons
     rc, meta, rows, eng = _pflow({"*": {"goto": RuntimeError("net::ERR_PROXY_CONNECTION_FAILED")}}, ["--url", "natgeo", "--retries", "1"])
     assert rc == output_writer.EXIT_REMOTE_API_ERROR and meta is None, rc
+
+
+@check("page_flow: a browser that closes mid-run is a failed URL (exit 5, or 6 with the rows already read), never a block (3) and never a paid solve on the stale challenge page; a navigating page is not a closed browser")
+def _():
+    # The challenge wait treated every read error as a redirect in progress:
+    # with the browser gone it kept the stale challenge page, could buy a
+    # solve for it and reported the URL as blocked (exit 3).
+    challenge = '<html><div class="g-recaptcha" data-sitekey="x"></div></html>'
+    for engine in _GONE_SHAPES:
+        rc, meta, rows, eng = _pflow({"*": {"html": challenge, "gone_on_read": 2, "gone_engine": engine}},
+                                     ["--url", "natgeo", "--solve-captcha", "off"])
+        assert rc == output_writer.EXIT_REMOTE_API_ERROR, f"{engine}: a closed browser on a challenge page exited {rc}"
+        solves = []
+        rc, meta, rows, eng = _pflow({"*": {"html": challenge, "gone_on_read": 2, "gone_engine": engine}},
+                                     ["--url", "natgeo"], solve=lambda: solves.append(1) or {"action": "solved"})
+        assert rc == output_writer.EXIT_REMOTE_API_ERROR and not solves, f"{engine}: exit {rc}, {len(solves)} solves"
+        rc, meta, rows, eng = _pflow({_PROFILE_URL: {"html": _fx("profile_natgeo")},
+                                      "*": {"html": _fx("profile_natgeo"), "gone_on_read": 1, "gone_engine": engine}},
+                                     ["--urls-file", str(_urls_file(["natgeo", "someone_else"]))])
+        assert rc == output_writer.EXIT_PARTIAL and len(rows) == 1 and meta["failed_pages"] == [2], (engine, rc, meta)
+    for message in ("Page.content: Unable to retrieve content because the page is navigating and changing the content.",
+                    "Execution context was destroyed, most likely because of a navigation.",
+                    "Page.goto: net::ERR_CONNECTION_CLOSED at https://www.instagram.com/natgeo/"):
+        assert not page_flow.browser_gone(Exception(message)), message
+    assert page_flow.browser_gone(page_flow.BrowserClosed("the CDP connection dropped"))
+
+
+@check("pyppeteer: a page read that never settles on a dropped CDP connection is a closed browser, not a hang")
+def _():
+    class _Conn:
+        _connected = False
+
+    class _Browser:
+        _connection = _Conn()
+
+    class _Page:
+        async def content(self):
+            await asyncio.sleep(60)
+
+    session = puppeteer_scraper._PyppeteerSession(_Page(), _Browser(), owns_browser=False)
+    saved = puppeteer_scraper.READ_TIMEOUT_S
+    puppeteer_scraper.READ_TIMEOUT_S = 0.05
+    try:
+        asyncio.run(session.content())
+        raise AssertionError("a read that never settles returned")
+    except page_flow.BrowserClosed:
+        pass
+    finally:
+        puppeteer_scraper.READ_TIMEOUT_S = saved
 
 
 @check("page_flow and the paid-solve budget: a page carrying a generic challenge marker (no Instagram route) gets at most --max-solves solves across the WHOLE run")
