@@ -15,6 +15,7 @@ that changes a default is called out at the top of its entry.
 
 ### Fixed
 
+- **A proxy's login is no longer printed in logs.** `ProxyEntry.masked()` showed a proxy as `login=***@host:port`, hiding the password but not the login, which for a 2Captcha proxy names the account. Logs that print the proxy in use, the canary's included, now show `***:***@host:port`. Seen 2026-12-02 in this family's public canary logs.
 - A browser that closes mid-run can no longer hang the pyppeteer engine or turn a challenged URL into a block.
   > Behaviour change: on a challenge page whose browser then closes, the URL is now a failed fetch (exit **5**, or **6** with the rows already read) instead of blocked (exit **3**), and no solve is bought for it.
 
